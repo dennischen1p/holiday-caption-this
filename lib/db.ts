@@ -14,7 +14,11 @@ export function db(): Sql {
 export type Row = Record<string, unknown>;
 export async function q<T = Row>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T[]> {
   const sql = db();
-  return (await sql(strings, ...values)) as unknown as T[];
+  const res = (await sql(strings, ...values)) as unknown;
+  // Depending on driver version/options, results come back as an array of rows or as { rows: [...] }
+  if (Array.isArray(res)) return res as T[];
+  const rows = (res as { rows?: unknown })?.rows;
+  return (Array.isArray(rows) ? rows : []) as T[];
 }
 
 let ready: Promise<void> | null = null;
