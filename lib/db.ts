@@ -1,4 +1,5 @@
 import { neon } from "@neondatabase/serverless";
+import { unstable_noStore as noStore } from "next/cache";
 
 type Sql = ReturnType<typeof neon>;
 let client: Sql | null = null;
@@ -6,13 +7,15 @@ let client: Sql | null = null;
 export function db(): Sql {
   const url = process.env.DATABASE_URL || process.env.POSTGRES_URL;
   if (!url) throw new Error("DATABASE_URL is not set. Connect a Neon database (see README).");
-  if (!client) client = neon(url);
+  // Never let Next.js cache database calls: the game state changes all the time.
+  if (!client) client = neon(url, { fetchOptions: { cache: "no-store" } });
   return client;
 }
 
 // Rows come back as plain objects
 export type Row = Record<string, unknown>;
 export async function q<T = Row>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T[]> {
+  noStore();
   const sql = db();
   const res = (await sql(strings, ...values)) as unknown;
   // Depending on driver version/options, results come back as an array of rows or as { rows: [...] }
