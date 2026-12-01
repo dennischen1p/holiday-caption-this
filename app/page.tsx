@@ -1,43 +1,50 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import Gate from "@/components/Gate";
 import Leaderboard from "@/components/Leaderboard";
-import type { GameState } from "@/lib/types";
+import Organizer from "@/components/Organizer";
+import type { GameState, Player } from "@/lib/types";
 
 const MAX = 140;
 
-function usePlayer() {
-  const [player, setPlayer] = useState<{ id: string; name: string; handle: string } | null>(null);
-  useEffect(() => {
-    let id = localStorage.getItem("hct:id");
-    if (!id) {
-      id = crypto.randomUUID();
-      localStorage.setItem("hct:id", id);
-    }
-    setPlayer({ id, name: localStorage.getItem("hct:name") ?? "", handle: localStorage.getItem("hct:handle") ?? "" });
-  }, []);
-  const save = (name: string, handle: string) => {
-    localStorage.setItem("hct:name", name);
-    localStorage.setItem("hct:handle", handle);
-    setPlayer((p) => (p ? { ...p, name, handle } : p));
-  };
-  return { player, save };
-}
-
 export default function Home() {
-  const { player, save } = usePlayer();
+  const [player, setPlayer] = useState<Player | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [state, setState] = useState<GameState | null>(null);
+  const [index, setIndex] = useState(0);
   const [draft, setDraft] = useState("");
-  const [nameDraft, setNameDraft] = useState("");
-  const [handleDraft, setHandleDraft] = useState("");
-  const [editingProfile, setEditingProfile] = useState(false);
-  const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("hct:player");
+      if (saved) setPlayer(JSON.parse(saved));
+    } catch {
+      /* ignore */
+    }
+    setLoaded(true);
+  }, []);
+
+  const join = (p: Player) => {
+    localStorage.setItem("hct:player", JSON.stringify(p));
+    setPlayer(p);
+  };
+
+  const signOut = () => {
+    localStorage.removeItem("hct:player");
+    setPlayer(null);
+  };
 
   const load = useCallback(async () => {
     if (!player) return;
-    const res = await fetch(`/api/state?playerId=${encodeURIComponent(player.id)}`, { cache: "no-store" });
-    if (res.ok) setState(await res.json());
+    try {
+      const res = await fetch(`/api/state?email=${encodeURIComponent(player.email)}`, { cache: "no-store" });
+      setState(await res.json());
+    } catch {
+      /* keep last state */
+    }
   }, [player]);
 
   useEffect(() => {
@@ -46,16 +53,21 @@ export default function Home() {
     return () => clearInterval(t);
   }, [load]);
 
+  const round = state?.round ?? null;
+  const images = round?.images ?? [];
+  const phase = round?.phase;
+  const safeIndex = Math.min(index, Math.max(images.length - 1, 0));
+  const image = images[safeIndex];
+
+  // Reset per-image UI when the image, round or phase changes
   useEffect(() => {
-    if (player) {
-      setNameDraft(player.name);
-      setHandleDraft(player.handle);
-    }
-  }, [player?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    setDraft("");
+    setMsg(null);
+  }, [image?.id, round?.id, phase]);
 
   useEffect(() => {
-    setDraft(state?.myCaption?.text ?? "");
-  }, [state?.round?.id, state?.myCaption?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    setIndex(0);
+  }, [phase]);
 
   const post = async (url: string, body: object, okText: string) => {
     setBusy(true);
@@ -66,207 +78,195 @@ export default function Home() {
       if (!data.ok) throw new Error(data.error || "Something went wrong");
       setMsg({ type: "ok", text: okText });
       await load();
+      return true;
     } catch (e) {
       setMsg({ type: "err", text: (e as Error).message });
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
-  if (!player || !state) return <p style={{ color: "#fff", textAlign: "center" }}>Loading the holiday cheer… 🎅</p>;
+  if (!loaded) return null;
+  if (!player) return <Gate onJoin={join} />;
 
-  const round = state.round;
-  const needsProfile = !player.name || editingProfile;
+  const myCaptions = state?.myCaptions ?? {};
+  const myVotes = state?.myVotes ?? {};
+  const captionedCount = images.filter((i) => myCaptions[i.id]).length;
+  const votedCount = images.filter((i) => myVotes[i.id] !== undefined).length;
+  const showSidebar = phase === "voting" || phase === "closed";
+  const myCaption = image ? myCaptions[image.id] : undefined;
+  const list = image ? state?.captionsByImage?.[image.id] ?? [] : [];
+
+  const submit = async () => {
+    if (!image || !draft.trim()) return;
+    if (!window.confirm("Captions are final and can't be edited. Submit this caption?")) return;
+    const ok = await post("/api/caption", { email: player.email, name: player.name, imageId: image.id, text: draft }, "Caption submitted.");
+    if (ok && safeIndex < images.length - 1) {
+      // Move to the next image the player hasn't captioned yet
+      const next = images.findIndex((img, i) => i > safeIndex && !myCaptions[img.id] && img.id !== image.id);
+      if (next !== -1) setTimeout(() => setIndex(next), 600);
+    }
+  };
 
   return (
     <>
       <header className="hero">
-        <h1>🎄 Holiday Caption This 🎄</h1>
-        <p>Write the funniest caption for the photo. Everyone votes. One winner takes the prize.</p>
-        <span className="prize">🏅 Winner gets {state.prize} Bonusly</span>
+        <div className="hero-inner">
+          <div className="row between">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="https://1password.com/logo-images/1password-logo-desktop-light@2x.png" width={100} alt="1Password" className="logo" />
+            <div className="who">
+              <span>{player.name}</span>
+              <button className="ghost-dark small" onClick={signOut}>
+                Not you?
+              </button>
+            </div>
+          </div>
+          <p className="eyebrow">Holiday game</p>
+          <h1>Holiday Caption This</h1>
+          <p className="lead">
+            {!round && "Loading the photos..."}
+            {phase === "submitting" && `You have all day: write a caption for each photo. Captions are final once submitted. Voting opens after submissions close, and the top caption wins ${state?.prize ?? 15} Bonusly.`}
+            {phase === "voting" && "Submissions are closed. Vote for your favorite caption on each photo."}
+            {phase === "closed" && "Voting is closed. Here are the results!"}
+          </p>
+          {round && (
+            <span className="pill">
+              {phase === "submitting" && `You've captioned ${captionedCount} of ${images.length}`}
+              {phase === "voting" && `You've voted on ${votedCount} of ${images.length}`}
+              {phase === "closed" && "Winner announced"}
+            </span>
+          )}
+        </div>
       </header>
 
-      {state.storage === "memory" && (
-        <div className="warn">
-          ⚠️ Storage isn&apos;t connected, so data is only kept in memory (fine for local testing). On Vercel, add an Upstash Redis
-          database so captions and votes are saved. See the README.
-        </div>
-      )}
+      <main className={`content ${showSidebar ? "with-sidebar" : ""}`}>
+        <div className="main-col">
+          {state?.error && <p className="hint-error">{state.error}</p>}
 
-      <div className="grid">
-        <div>
-          <section className="card">
-            {!round ? (
-              <>
-                <h2>No round yet ☃️</h2>
-                <p className="muted">The host hasn&apos;t started a round. Check back soon!</p>
-              </>
-            ) : (
-              <>
-                <div className="row" style={{ justifyContent: "space-between" }}>
-                  <span className={`phase ${round.phase}`}>
-                    {round.phase === "submitting" && "✍️ Submitting captions"}
-                    {round.phase === "voting" && "🗳️ Voting is open"}
-                    {round.phase === "closed" && "🏁 Round closed"}
-                  </span>
-                  <span className="muted small">
-                    Round #{round.number} · {round.captionCount} captions · {round.voteCount} votes
-                  </span>
-                </div>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img className="photo" src={round.image.url} alt={round.image.alt} />
-                <div className="credit">
-                  Photo by <a href={round.image.creditUrl} target="_blank" rel="noreferrer">{round.image.credit}</a> on{" "}
-                  <a href={round.image.sourceUrl} target="_blank" rel="noreferrer">Unsplash</a>
-                </div>
-              </>
-            )}
-          </section>
+          {phase === "closed" && state?.winner && (
+            <section className="winner-banner" aria-live="polite">
+              <p className="eyebrow">Winner</p>
+              <p className="big">{state.winner.name}</p>
+              <p className="quote">&ldquo;{state.winner.text}&rdquo;</p>
+              <p className="muted">
+                {state.winner.votes} vote{state.winner.votes === 1 ? "" : "s"} | +{state.prize} Bonusly
+              </p>
+            </section>
+          )}
 
-          {round && (
-            <section className="card">
-              {needsProfile ? (
-                <>
-                  <h2>👋 Who are you?</h2>
-                  <label htmlFor="name">Display name</label>
-                  <input id="name" maxLength={40} value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} placeholder="Jane Doe" />
-                  <label htmlFor="handle">Bonusly @handle (so we can send your prize)</label>
-                  <input id="handle" maxLength={40} value={handleDraft} onChange={(e) => setHandleDraft(e.target.value)} placeholder="jane.doe" />
-                  <div className="row" style={{ marginTop: 12 }}>
+          {!round && !state?.error && (
+            <section className="panel empty">
+              <p className="muted">Loading the photos...</p>
+            </section>
+          )}
+
+          {round && image && (
+            <section className="panel viewer" aria-label={`Image ${safeIndex + 1} of ${images.length}`}>
+              <div className="row between nav">
+                <button className="ghost" disabled={safeIndex === 0} onClick={() => setIndex(safeIndex - 1)} aria-label="Previous image">
+                  &lt;- Previous
+                </button>
+                <span className="counter">
+                  Image {safeIndex + 1} of {images.length}
+                </span>
+                <button className="ghost" disabled={safeIndex === images.length - 1} onClick={() => setIndex(safeIndex + 1)} aria-label="Next image">
+                  Next -&gt;
+                </button>
+              </div>
+
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img className="photo" src={image.src} alt={image.alt || `Holiday photo ${safeIndex + 1}`} />
+
+              <div className="dots" role="tablist" aria-label="Choose an image">
+                {images.map((img, i) => {
+                  const done = phase === "submitting" ? !!myCaptions[img.id] : phase === "voting" ? myVotes[img.id] !== undefined : false;
+                  return (
                     <button
-                      disabled={!nameDraft.trim()}
-                      onClick={() => {
-                        save(nameDraft.trim(), handleDraft.trim().replace(/^@+/, ""));
-                        setEditingProfile(false);
-                      }}
+                      key={img.id}
+                      role="tab"
+                      aria-selected={i === safeIndex}
+                      aria-label={`Image ${i + 1}${done ? " (done)" : ""}`}
+                      className={`dot ${i === safeIndex ? "current" : ""} ${done ? "done" : ""}`}
+                      onClick={() => setIndex(i)}
                     >
-                      Let&apos;s play
+                      {i + 1}
                     </button>
+                  );
+                })}
+              </div>
+
+              {phase === "submitting" &&
+                (myCaption ? (
+                  <div className="locked">
+                    <p className="eyebrow">Your caption (final)</p>
+                    <p className="quote">&ldquo;{myCaption}&rdquo;</p>
                   </div>
-                </>
-              ) : (
-                <>
-                  <p className="small muted" style={{ marginTop: 0 }}>
-                    Playing as <strong>{player.name}</strong>
-                    {player.handle && <> (@{player.handle})</>} ·{" "}
-                    <a href="#" onClick={(e) => (e.preventDefault(), setEditingProfile(true))}>change</a>
-                  </p>
+                ) : (
+                  <div className="compose">
+                    <label htmlFor="caption">Your caption</label>
+                    <textarea id="caption" maxLength={MAX} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Make us laugh..." />
+                    <div className="row between">
+                      <span className="muted">
+                        {draft.length}/{MAX} | Captions can&apos;t be edited after you submit
+                      </span>
+                      <button className="cta" disabled={busy || !draft.trim()} onClick={submit}>
+                        Submit caption
+                      </button>
+                    </div>
+                  </div>
+                ))}
 
-                  {round.phase === "submitting" && (
-                    <>
-                      <h2>{state.myCaption ? "✏️ Edit your caption" : "✍️ Your caption"}</h2>
-                      <textarea
-                        maxLength={MAX}
-                        value={draft}
-                        onChange={(e) => setDraft(e.target.value)}
-                        placeholder="When you realize the ugly sweater contest is mandatory…"
-                      />
-                      <div className="row" style={{ justifyContent: "space-between", marginTop: 8 }}>
-                        <span className="muted small">{draft.length}/{MAX}</span>
-                        <button
-                          disabled={busy || !draft.trim()}
-                          onClick={() =>
-                            post(
-                              "/api/caption",
-                              { playerId: player.id, name: player.name, handle: player.handle, text: draft },
-                              state.myCaption ? "Caption updated! 🎁" : "Caption submitted! 🎁"
-                            )
-                          }
-                        >
-                          {state.myCaption ? "Update caption" : "Submit caption"}
-                        </button>
-                      </div>
-                      <p className="muted small">One caption per person. You can edit it until voting opens. Captions stay anonymous during voting.</p>
-                    </>
-                  )}
-
-                  {round.phase === "voting" && (
-                    <>
-                      <h2>🗳️ Pick your favorite</h2>
-                      <p className="muted small">Captions are anonymous. You can change your vote until the host closes the round. No voting for yourself!</p>
-                      <ul className="captions">
-                        {state.captions?.map((c) => (
-                          <li key={c.id} className={`${state.myVote === c.id ? "selected" : ""} ${c.mine ? "mine" : ""}`}>
-                            <span className="text">“{c.text}”</span>
-                            {c.mine ? (
-                              <span className="muted small">yours</span>
-                            ) : (
-                              <button
-                                className={state.myVote === c.id ? "green" : "secondary"}
-                                disabled={busy}
-                                onClick={() => post("/api/vote", { playerId: player.id, captionId: c.id }, "Vote counted! 🗳️")}
-                              >
-                                {state.myVote === c.id ? "✓ Voted" : "Vote"}
-                              </button>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
-
-                  {round.phase === "closed" && (
-                    <>
-                      {round.winner ? (
-                        <div className="winner-banner">
-                          <div>🎉 Round #{round.number} winner 🎉</div>
-                          <div className="big">{round.winner.name}</div>
-                          <div>“{round.winner.text}”</div>
-                          <div className="small muted">
-                            {round.winner.votes} vote{round.winner.votes === 1 ? "" : "s"} · +{state.prize} Bonusly
-                          </div>
+              {phase !== "submitting" && (
+                <ul className="captions" aria-label="Captions">
+                  {list.length === 0 && <li className="muted">No captions for this photo.</li>}
+                  {list.map((c) => {
+                    const selected = myVotes[image.id] === c.id;
+                    return (
+                      <li key={c.id} className={`${selected ? "selected" : ""} ${c.winner ? "winner" : ""}`}>
+                        <div className="cap-text">
+                          <p className="quote">&ldquo;{c.text}&rdquo;</p>
+                          {phase === "closed" && (
+                            <p className="muted">
+                              {c.name} | {c.votes} vote{c.votes === 1 ? "" : "s"}
+                              {c.winner ? " | Winner" : ""}
+                            </p>
+                          )}
                         </div>
-                      ) : (
-                        <p className="muted">No captions this round.</p>
-                      )}
-                      <h2>Results</h2>
-                      <ul className="captions">
-                        {state.captions?.map((c) => (
-                          <li key={c.id} className={c.winner ? "winner" : ""}>
-                            <span>
-                              <span className="text">“{c.text}”</span>
-                              <br />
-                              <span className="muted small">{c.name}</span>
-                            </span>
-                            <span className="votes">{c.votes} 🗳️</span>
-                          </li>
-                        ))}
-                      </ul>
-                    </>
-                  )}
+                        {phase === "voting" &&
+                          (c.mine ? (
+                            <span className="muted">Yours</span>
+                          ) : (
+                            <button
+                              className={selected ? "cta" : "ghost"}
+                              aria-pressed={selected}
+                              disabled={busy}
+                              onClick={() => post("/api/vote", { email: player.email, imageId: image.id, captionId: c.id }, "Vote counted. You can change it until voting closes.")}
+                            >
+                              {selected ? "Voted" : "Vote"}
+                            </button>
+                          ))}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
 
-                  {msg && <p className={msg.type}>{msg.text}</p>}
-                </>
+              {msg && (
+                <p className={msg.type === "ok" ? "ok" : "hint-error"} role="status">
+                  {msg.text}
+                </p>
               )}
             </section>
           )}
         </div>
 
-        <div>
-          <Leaderboard rows={state.leaderboard} />
-          {state.history.length > 0 && (
-            <section className="card">
-              <h2>📜 Past winners</h2>
-              <ul style={{ paddingLeft: 18, margin: 0 }}>
-                {state.history.map((h) => (
-                  <li key={h.id} style={{ marginBottom: 8 }}>
-                    <strong>#{h.number}</strong>{" "}
-                    {h.winner ? (
-                      <>
-                        {h.winner.name}: “{h.winner.text}” <span className="muted small">({h.winner.votes} votes)</span>
-                      </>
-                    ) : (
-                      <span className="muted">no winner</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-        </div>
-      </div>
-      <footer>
-        Happy holidays! · <a href="/admin">Host panel</a>
+        {showSidebar && <Leaderboard rows={state?.leaderboard ?? []} prize={state?.prize ?? 15} final={phase === "closed"} />}
+      </main>
+
+      <footer className="footer">
+        <Organizer onChanged={load} />
       </footer>
     </>
   );

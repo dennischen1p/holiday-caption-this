@@ -1,43 +1,24 @@
-import { createHash, randomUUID } from "crypto";
-import { kv, storageMode } from "./store";
-import { findImage, HolidayImage, IMAGES } from "./images";
+import { createHash } from "crypto";
+import { ensureSchema, q } from "./db";
+import { IMAGES } from "./images";
 
 export const PRIZE = 15;
 export const MAX_CAPTION = 140;
+export const EMAIL_DOMAIN = "@agilebits.com";
 
 export type Phase = "submitting" | "voting" | "closed";
 
-export type Round = {
-  id: string;
-  number: number;
-  image: HolidayImage;
+// There is a single game (row id = 1). It is created automatically and opens for captions right away.
+const GAME_ID = 1;
+
+type RoundRow = {
+  id: number;
   phase: Phase;
-  startedAt: number;
-  closedAt?: number;
-  winner?: { id: string; name: string; handle?: string; text: string; votes: number; bonuslySent?: boolean; bonuslyError?: string };
+  winner_caption_id: number | null;
+  bonusly_sent: boolean;
 };
 
-type Caption = { id: string; ownerId: string; name: string; handle?: string; text: string; ts: number };
-
-export type LeaderRow = { name: string; handle?: string; wins: number; bonusly: number; votes: number; captions: number };
-
-const K = {
-  round: "hct:round",
-  roundCount: "hct:roundCount",
-  history: "hct:history",
-  leaderboard: "hct:leaderboard",
-  captions: (rid: string) => `hct:r:${rid}:captions`,
-  votes: (rid: string) => `hct:r:${rid}:votes`,
-};
-
-const parse = <T>(s: string | null | undefined): T | null => {
-  if (s == null) return null;
-  try {
-    return JSON.parse(s) as T;
-  } catch {
-    return null;
-  }
-};
+type CaptionRow = { id: number; image_id: string; email: string; name: string; text: string; created_at: string; votes: number };
 
 export const clean = (s: unknown, max: number) =>
   String(s ?? "")
@@ -45,250 +26,200 @@ export const clean = (s: unknown, max: number) =>
     .trim()
     .slice(0, max);
 
-export const cleanHandle = (s: unknown) => clean(s, 40).replace(/^@+/, "").replace(/[^\w.\-]/g, "");
-
-const captionIdFor = (playerId: string, roundId: string) =>
-  createHash("sha256").update(`${playerId}:${roundId}`).digest("hex").slice(0, 16);
-
-const nameKey = (name: string) => name.toLowerCase();
-
-export async function getRound(): Promise<Round | null> {
-  return parse<Round>(await kv.get(K.round));
+export function normalizeEmail(s: unknown): string {
+  return clean(s, 120).toLowerCase();
 }
 
-async function saveRound(r: Round) {
-  await kv.set(K.round, JSON.stringify(r));
+export function isWorkEmail(email: string): boolean {
+  return /^[^\s@]+@agilebits\.com$/.test(email);
 }
 
-async function getCaptions(rid: string): Promise<Caption[]> {
-  const all = await kv.hgetall(K.captions(rid));
-  return Object.values(all)
-    .map((v) => parse<Caption>(v))
-    .filter((c): c is Caption => !!c)
-    .sort((a, b) => a.ts - b.ts);
+async function currentRound(): Promise<RoundRow> {
+  await ensureSchema();
+  const select = () => q<RoundRow>`
+    SELECT id, phase, winner_caption_id, bonusly_sent FROM rounds WHERE id = ${GAME_ID}`;
+  let rows = await select();
+  if (!rows[0]) {
+    await q`INSERT INTO rounds (id, number, phase, images)
+            VALUES (${GAME_ID}, 1, 'submitting', ${JSON.stringify(IMAGES)}::jsonb)
+            ON CONFLICT (id) DO NOTHING`;
+    rows = await select();
+  }
+  return rows[0];
 }
 
-async function getVotes(rid: string): Promise<Record<string, string>> {
-  return kv.hgetall(K.votes(rid));
+async function roundCaptions(roundId: number): Promise<CaptionRow[]> {
+  return q<CaptionRow>`
+    SELECT c.id, c.image_id, c.email, c.name, c.text, c.created_at,
+           (SELECT COUNT(*) FROM votes v WHERE v.caption_id = c.id)::int AS votes
+    FROM captions c
+    WHERE c.round_id = ${roundId}
+    ORDER BY c.created_at ASC, c.id ASC`;
 }
 
-function tally(captions: Caption[], votes: Record<string, string>) {
-  const counts: Record<string, number> = {};
-  for (const c of captions) counts[c.id] = 0;
-  for (const cid of Object.values(votes)) if (cid in counts) counts[cid]++;
-  return counts;
+// Players ranked by total votes their captions have received in this game.
+export async function getLeaderboard(winnerCaptionId: number | null) {
+  const rows = await q<{ email: string; name: string; entries: number; votes: number; has_winner: boolean }>`
+    WITH vc AS (SELECT caption_id, COUNT(*)::int AS n FROM votes WHERE round_id = ${GAME_ID} GROUP BY caption_id)
+    SELECT c.email,
+           (ARRAY_AGG(c.name ORDER BY c.created_at DESC))[1] AS name,
+           COUNT(*)::int AS entries,
+           COALESCE(SUM(vc.n), 0)::int AS votes,
+           BOOL_OR(c.id = ${winnerCaptionId ?? -1}) AS has_winner
+    FROM captions c
+    LEFT JOIN vc ON vc.caption_id = c.id
+    WHERE c.round_id = ${GAME_ID}
+    GROUP BY c.email
+    ORDER BY has_winner DESC, votes DESC, MIN(c.created_at) ASC
+    LIMIT 25`;
+  return rows.map((r) => ({ name: r.name, votes: r.votes, entries: r.entries, winner: r.has_winner }));
 }
 
-// Stable pseudo-shuffle so voters don't just pick the first caption.
-const shuffleKey = (rid: string, cid: string) => createHash("md5").update(rid + cid).digest("hex");
+// Stable shuffle so voters don't just pick the first caption
+const shuffleKey = (roundId: number, id: number) => createHash("md5").update(`${roundId}:${id}`).digest("hex");
 
-export async function getLeaderboard(): Promise<LeaderRow[]> {
-  const all = await kv.hgetall(K.leaderboard);
-  return Object.values(all)
-    .map((v) => parse<LeaderRow>(v))
-    .filter((r): r is LeaderRow => !!r)
-    .sort((a, b) => b.wins - a.wins || b.votes - a.votes || a.name.localeCompare(b.name));
-}
+export async function getState(emailRaw: string | null, admin = false) {
+  const round = await currentRound();
+  const images = IMAGES;
 
-export async function getHistory(): Promise<Round[]> {
-  return parse<Round[]>(await kv.get(K.history)) ?? [];
-}
+  const email = emailRaw ? normalizeEmail(emailRaw) : "";
+  const captions = await roundCaptions(round.id);
+  const submissionsClosed = round.phase !== "submitting";
 
-export async function getPublicState(playerId: string | null, admin = false) {
-  const round = await getRound();
-  const [leaderboard, history] = await Promise.all([getLeaderboard(), getHistory()]);
-  if (!round) return { storage: storageMode, prize: PRIZE, round: null, leaderboard, history };
+  const myCaptions: Record<string, string> = {};
+  for (const c of captions) if (c.email === email) myCaptions[c.image_id] = c.text;
 
-  const captions = await getCaptions(round.id);
-  const votes = await getVotes(round.id);
-  const counts = tally(captions, votes);
-  const myCaptionId = playerId ? captionIdFor(playerId, round.id) : null;
-  const myCaption = captions.find((c) => c.id === myCaptionId) ?? null;
-  const myVote = playerId ? votes[playerId] ?? null : null;
+  const myVotes: Record<string, number> = {};
+  if (email) {
+    const v = await q<{ image_id: string; caption_id: number }>`
+      SELECT image_id, caption_id FROM votes WHERE round_id = ${round.id} AND voter_email = ${email}`;
+    for (const row of v) myVotes[row.image_id] = row.caption_id;
+  }
 
-  let list: { id: string; text: string; mine: boolean; name?: string; votes?: number; winner?: boolean }[] = [];
-  if (round.phase === "voting" || admin) {
-    list = captions
-      .map((c) => ({
+  // Players see other captions only after submissions close.
+  let captionsByImage: Record<string, { id: number; text: string; mine: boolean; name?: string; email?: string; votes?: number; winner?: boolean }[]> | null = null;
+  if (submissionsClosed || admin) {
+    captionsByImage = {};
+    for (const img of images) captionsByImage[img.id] = [];
+    const showResults = round.phase === "closed" || admin;
+    for (const c of captions) {
+      if (!captionsByImage[c.image_id]) captionsByImage[c.image_id] = [];
+      captionsByImage[c.image_id].push({
         id: c.id,
         text: c.text,
-        mine: c.id === myCaptionId,
-        ...(admin ? { name: c.name, votes: counts[c.id] } : {}),
-      }))
-      .sort((a, b) => shuffleKey(round.id, a.id).localeCompare(shuffleKey(round.id, b.id)));
+        mine: c.email === email,
+        ...(showResults ? { name: c.name, votes: c.votes, winner: c.id === round.winner_caption_id } : {}),
+        ...(admin ? { email: c.email } : {}),
+      });
+    }
+    for (const list of Object.values(captionsByImage)) {
+      if (round.phase === "closed") list.sort((a, b) => (b.votes ?? 0) - (a.votes ?? 0));
+      else list.sort((a, b) => shuffleKey(round.id, a.id).localeCompare(shuffleKey(round.id, b.id)));
+    }
   }
-  if (round.phase === "closed") {
-    list = captions
-      .map((c) => ({
-        id: c.id,
-        text: c.text,
-        mine: c.id === myCaptionId,
-        name: c.name,
-        votes: counts[c.id],
-        winner: round.winner?.id === c.id,
-      }))
-      .sort((a, b) => (b.votes ?? 0) - (a.votes ?? 0));
-  }
+
+  const w = round.winner_caption_id ? captions.find((c) => c.id === round.winner_caption_id) : undefined;
+  const winner =
+    round.phase === "closed" && w
+      ? { name: w.name, text: w.text, imageId: w.image_id, votes: w.votes, ...(admin ? { email: w.email, bonuslySent: round.bonusly_sent } : {}) }
+      : null;
 
   return {
-    storage: storageMode,
     prize: PRIZE,
-    round: { ...round, captionCount: captions.length, voteCount: Object.keys(votes).length },
-    myCaption: myCaption ? { id: myCaption.id, text: myCaption.text } : null,
-    myVote,
-    captions: list,
-    leaderboard,
-    history,
+    round: { id: round.id, phase: round.phase, images },
+    myCaptions,
+    myVotes,
+    captionsByImage,
+    winner,
+    leaderboard: submissionsClosed || admin ? await getLeaderboard(round.phase === "closed" ? round.winner_caption_id : null) : null,
+    ...(admin
+      ? {
+          stats: {
+            players: new Set(captions.map((c) => c.email)).size,
+            captions: captions.length,
+            perImage: Object.fromEntries(images.map((i) => [i.id, captions.filter((c) => c.image_id === i.id).length])),
+          },
+        }
+      : {}),
   };
 }
 
-export async function submitCaption(playerId: string, name: string, handle: string, text: string) {
-  const round = await getRound();
-  if (!round) throw new Error("No round is running yet.");
-  if (round.phase !== "submitting") throw new Error("Caption submissions are closed for this round.");
-  if (!playerId || !name) throw new Error("Please enter your name first.");
+export async function submitCaption(emailRaw: string, nameRaw: string, imageId: string, textRaw: string) {
+  const email = normalizeEmail(emailRaw);
+  const name = clean(nameRaw, 40);
+  const text = clean(textRaw, MAX_CAPTION);
+  if (!name) throw new Error("Please enter your name.");
+  if (!isWorkEmail(email)) throw new Error(`Please use your ${EMAIL_DOMAIN} email.`);
   if (!text) throw new Error("Caption can't be empty.");
-  const id = captionIdFor(playerId, round.id);
-  const existing = parse<Caption>(await kv.hget(K.captions(round.id), id));
-  const caption: Caption = { id, ownerId: playerId, name, handle: handle || undefined, text, ts: existing?.ts ?? Date.now() };
-  await kv.hset(K.captions(round.id), id, JSON.stringify(caption));
-  return { id, text };
+
+  const round = await currentRound();
+  if (round.phase !== "submitting") throw new Error("Submissions are closed.");
+  if (!IMAGES.some((i) => i.id === imageId)) throw new Error("Unknown image.");
+
+  const rows = await q<{ id: number }>`
+    INSERT INTO captions (round_id, image_id, email, name, text)
+    VALUES (${round.id}, ${imageId}, ${email}, ${name}, ${text})
+    ON CONFLICT (round_id, image_id, email) DO NOTHING
+    RETURNING id`;
+  if (rows.length === 0) throw new Error("You already submitted a caption for this image. Captions can't be edited.");
 }
 
-export async function castVote(playerId: string, captionId: string) {
-  const round = await getRound();
-  if (!round) throw new Error("No round is running yet.");
+export async function castVote(emailRaw: string, imageId: string, captionId: number) {
+  const email = normalizeEmail(emailRaw);
+  if (!isWorkEmail(email)) throw new Error(`Please use your ${EMAIL_DOMAIN} email.`);
+  const round = await currentRound();
   if (round.phase !== "voting") throw new Error("Voting isn't open right now.");
-  if (!playerId) throw new Error("Missing player id.");
-  const target = await kv.hget(K.captions(round.id), captionId);
-  if (!target) throw new Error("That caption doesn't exist.");
-  if (captionId === captionIdFor(playerId, round.id)) throw new Error("Nice try! You can't vote for your own caption.");
-  await kv.hset(K.votes(round.id), playerId, captionId);
+
+  const target = await q<{ email: string }>`
+    SELECT email FROM captions WHERE id = ${captionId} AND round_id = ${round.id} AND image_id = ${imageId}`;
+  if (!target[0]) throw new Error("That caption doesn't exist.");
+  if (target[0].email === email) throw new Error("Nice try! You can't vote for your own caption.");
+
+  await q`
+    INSERT INTO votes (round_id, image_id, voter_email, caption_id)
+    VALUES (${round.id}, ${imageId}, ${email}, ${captionId})
+    ON CONFLICT (round_id, image_id, voter_email) DO UPDATE SET caption_id = EXCLUDED.caption_id, created_at = NOW()`;
 }
 
-// ---------- Admin ----------
+// ---------- Organizer actions ----------
 
-export async function newRound(imageId?: string, customUrl?: string) {
-  const current = await getRound();
-  if (current && current.phase !== "closed") throw new Error("Close the current round before starting a new one.");
-  let image: HolidayImage | undefined;
-  if (customUrl) {
-    if (!/^https:\/\//.test(customUrl)) throw new Error("Custom image URL must start with https://");
-    image = { id: "custom", url: customUrl, alt: "Custom holiday image", credit: "Custom image", creditUrl: customUrl, sourceUrl: customUrl };
-  } else if (imageId && imageId !== "random") {
-    image = findImage(imageId);
-  } else {
-    const used = new Set((await getHistory()).map((r) => r.image.id));
-    const fresh = IMAGES.filter((i) => !used.has(i.id));
-    const pool = fresh.length ? fresh : IMAGES;
-    image = pool[Math.floor(Math.random() * pool.length)];
-  }
-  if (!image) throw new Error("Unknown image.");
-  const number = Number((await kv.get(K.roundCount)) ?? 0) + 1;
-  await kv.set(K.roundCount, String(number));
-  const round: Round = { id: randomUUID(), number, image, phase: "submitting", startedAt: Date.now() };
-  await saveRound(round);
-  return round;
+export async function openVoting() {
+  const round = await currentRound();
+  if (round.phase !== "submitting") throw new Error("Submissions are already closed.");
+  const n = await q<{ n: number }>`SELECT COUNT(*)::int AS n FROM captions WHERE round_id = ${round.id}`;
+  if ((n[0]?.n ?? 0) === 0) throw new Error("No captions yet. Wait for at least one submission.");
+  await q`UPDATE rounds SET phase = 'voting' WHERE id = ${round.id}`;
 }
 
-export async function startVoting() {
-  const round = await getRound();
-  if (!round || round.phase !== "submitting") throw new Error("No round is accepting captions.");
-  const captions = await getCaptions(round.id);
-  if (captions.length < 2) throw new Error("Need at least 2 captions before voting.");
-  round.phase = "voting";
-  await saveRound(round);
-}
-
-export async function deleteCaption(captionId: string) {
-  const round = await getRound();
-  if (!round || round.phase === "closed") throw new Error("No active round.");
-  await kv.hdel(K.captions(round.id), captionId);
-  // Remove votes pointing at the deleted caption
-  const votes = await getVotes(round.id);
-  for (const [voter, cid] of Object.entries(votes)) if (cid === captionId) await kv.hdel(K.votes(round.id), voter);
-}
-
-async function sendBonusly(handle: string, text: string, number: number) {
-  const token = process.env.BONUSLY_API_TOKEN;
-  if (!token) return { sent: false };
-  const tag = process.env.BONUSLY_HASHTAG || "#holidayfun";
-  const reason = `+${PRIZE} @${handle} for winning Holiday Caption This round #${number} with "${text}" ${tag}`;
-  const res = await fetch("https://bonus.ly/api/v1/bonuses", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ reason }),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok || body?.success === false) return { sent: false, error: body?.message || `Bonusly error ${res.status}` };
-  return { sent: true };
-}
-
-export async function closeRound() {
-  const round = await getRound();
-  if (!round || round.phase !== "voting") throw new Error("No round is in voting.");
-  const captions = await getCaptions(round.id);
-  const votes = await getVotes(round.id);
-  const counts = tally(captions, votes);
-
-  // Winner: most votes; tie goes to the earliest submission (captions are sorted by ts).
-  let best: Caption | null = null;
-  for (const c of captions) if (!best || counts[c.id] > counts[best.id]) best = c;
-
-  // Update leaderboard for every participant
-  for (const c of captions) {
-    const key = nameKey(c.name);
-    const row = parse<LeaderRow>(await kv.hget(K.leaderboard, key)) ?? { name: c.name, wins: 0, bonusly: 0, votes: 0, captions: 0 };
-    row.name = c.name;
-    if (c.handle) row.handle = c.handle;
-    row.captions += 1;
-    row.votes += counts[c.id];
-    if (best && c.id === best.id) {
-      row.wins += 1;
-      row.bonusly += PRIZE;
-    }
-    await kv.hset(K.leaderboard, key, JSON.stringify(row));
-  }
-
-  round.phase = "closed";
-  round.closedAt = Date.now();
-  if (best) {
-    round.winner = { id: best.id, name: best.name, handle: best.handle, text: best.text, votes: counts[best.id] };
-    if (best.handle) {
-      try {
-        const r = await sendBonusly(best.handle, best.text, round.number);
-        round.winner.bonuslySent = r.sent;
-        if (r.error) round.winner.bonuslyError = r.error;
-      } catch (e) {
-        round.winner.bonuslyError = (e as Error).message;
-      }
-    }
-  }
-  await saveRound(round);
-  const history = await getHistory();
-  history.unshift(round);
-  await kv.set(K.history, JSON.stringify(history.slice(0, 25)));
-  return round;
+export async function closeVoting() {
+  const round = await currentRound();
+  if (round.phase !== "voting") throw new Error("Voting isn't open.");
+  // Winner: most votes across all images. Tie goes to the earliest submission.
+  const best = await q<{ id: number }>`
+    SELECT c.id FROM captions c
+    LEFT JOIN votes v ON v.caption_id = c.id
+    WHERE c.round_id = ${round.id}
+    GROUP BY c.id, c.created_at
+    ORDER BY COUNT(v.caption_id) DESC, c.created_at ASC, c.id ASC
+    LIMIT 1`;
+  await q`UPDATE rounds SET phase = 'closed', closed_at = NOW(), winner_caption_id = ${best[0]?.id ?? null} WHERE id = ${round.id}`;
 }
 
 export async function markBonuslySent() {
-  const round = await getRound();
-  if (!round?.winner) throw new Error("No winner to mark.");
-  round.winner.bonuslySent = true;
-  delete round.winner.bonuslyError;
-  await saveRound(round);
-  const history = await getHistory();
-  if (history[0]?.id === round.id) {
-    history[0] = round;
-    await kv.set(K.history, JSON.stringify(history));
-  }
+  const round = await currentRound();
+  if (round.phase !== "closed") throw new Error("The winner hasn't been announced yet.");
+  await q`UPDATE rounds SET bonusly_sent = TRUE WHERE id = ${round.id}`;
 }
 
+export async function deleteCaption(captionId: number) {
+  const round = await currentRound();
+  if (round.phase === "closed") throw new Error("The game is already finished.");
+  await q`DELETE FROM captions WHERE id = ${captionId} AND round_id = ${round.id}`;
+}
+
+// Clear all captions and votes and reopen submissions (e.g. to run the game again next year).
 export async function resetAll() {
-  const round = await getRound();
-  if (round) {
-    await kv.del(K.captions(round.id));
-    await kv.del(K.votes(round.id));
-  }
-  await Promise.all([kv.del(K.round), kv.del(K.roundCount), kv.del(K.history), kv.del(K.leaderboard)]);
+  await currentRound();
+  await q`TRUNCATE votes, captions RESTART IDENTITY`;
+  await q`UPDATE rounds SET phase = 'submitting', winner_caption_id = NULL, bonusly_sent = FALSE, closed_at = NULL WHERE id = ${GAME_ID}`;
 }

@@ -1,61 +1,81 @@
-# 🎄 Holiday Caption This
+# Holiday Caption This
 
-A team game: everyone writes a caption for a funny holiday photo, the team votes, and **the winner gets 15 Bonusly**. Includes a running **leaderboard** and past winners.
+Internal holiday game: everyone captions a set of funny holiday photos, the organizer opens voting, everyone votes, and the top caption wins **15 Bonusly**.
 
-Built with Next.js 14 (App Router) + Upstash Redis. Deploys to Vercel in a few minutes.
+Built with Next.js 14 + Neon Postgres. Deploys to Vercel.
 
-## How a round works
+## How it plays
 
-1. **Host** opens `/admin`, picks a photo (or 🎲 random, or pastes a URL) and clicks **Start round**.
-2. **Players** open the site, enter their name + Bonusly @handle, and submit **one caption** (editable until voting opens).
-3. Host clicks **Open voting**. Captions show up **anonymously** in shuffled order. Each player gets 1 vote (changeable) and can't vote for themselves.
-4. Host clicks **Close round & pick winner**. Most votes wins (a tie goes to whoever submitted first).
-5. The winner gets **+15 Bonusly**: sent automatically if `BONUSLY_API_TOKEN` is set, otherwise the host panel shows a ready-to-copy Bonusly message and a "Mark as sent" button.
-6. The leaderboard updates: wins, Bonusly earned, total votes received, entries.
+1. **Morning**: share the link. The 8 photos are already there and submissions are open as soon as the site is deployed. No setup needed.
+2. **Sign in screen**: players enter their name and an `@agilebits.com` email.
+3. **All day**: photos are shown **one at a time** (Previous / Next, or the numbered buttons). Players write **one caption per photo**. Captions are **final** and can't be edited. Nobody sees other people's captions.
+4. **End of day**: the organizer (bottom of the page, "Organizer login", uses `ADMIN_KEY`) clicks **Close submissions and open voting**. Every screen updates within a few seconds.
+5. **Voting**: each photo shows with all its captions below (anonymous, shuffled). One vote per photo, changeable until voting closes, no voting for yourself. The **leaderboard appears on the right** (players ranked by total votes received).
+6. Organizer clicks **Close voting**. The single caption with the most votes across all photos wins **15 Bonusly** (ties go to the earliest submission). Names and vote counts are revealed.
+7. Organizer copies the ready-made Bonusly message, sends it, and clicks **Mark as sent**.
 
-The page refreshes every 4 seconds, so everyone sees phase changes live.
+To run it again later, use **Reset game** in the organizer's Danger zone (deletes all captions and votes and reopens submissions).
 
 ## Deploy
 
 ### 1. Push to GitHub
 ```bash
 cd holiday-caption-this
-git init && git add . && git commit -m "Holiday Caption This"
+git init
+git add .
+git commit -m "Holiday Caption This"
 git branch -M main
 git remote add origin https://github.com/<org>/holiday-caption-this.git
 git push -u origin main
 ```
 
 ### 2. Import into Vercel
-1. vercel.com → **Add New… → Project** → import the GitHub repo (framework auto-detects as Next.js).
-2. **Environment Variables** → add `ADMIN_PASSWORD` (the host panel password).
-3. Deploy.
+1. vercel.com -> **Add New... -> Project** -> import the repo (framework: Next.js, auto-detected).
+2. Under **Environment Variables**, add `ADMIN_KEY` = a long secret only you know.
+3. Click **Deploy**. (The first deploy works, but the game needs the database from step 3.)
 
-### 3. Add storage (required for real use)
-1. In the Vercel project → **Storage** → **Create Database** → **Upstash for Redis** (free tier is plenty) → connect it to the project.
-   This sets `KV_REST_API_URL` and `KV_REST_API_TOKEN` automatically.
-2. **Redeploy** so the new variables are picked up.
+### 3. Create the Neon database
+**Option A: through Vercel (easiest)**
+1. In your Vercel project, open the **Storage** tab -> **Create Database** -> choose **Neon** (Serverless Postgres) -> **Continue**.
+2. Accept the Neon terms, pick the **Free** plan and a region close to your Vercel functions (default Vercel region is Washington, D.C. `iad1`, so pick **US East**).
+3. Name it (e.g. `holiday-caption-this`) -> **Create**.
+4. On the connect screen, connect it to this project for **Production, Preview and Development**. This adds `DATABASE_URL` (and a few other `PG*` / `POSTGRES_*` variables) automatically.
+5. Go to **Deployments** -> latest deployment -> **...** -> **Redeploy** so the app picks up `DATABASE_URL`.
 
-Without Redis the app falls back to in-memory storage (shows a yellow warning). That's fine locally but **will lose data on Vercel**.
+**Option B: a Neon account you create yourself**
+1. Sign up at neon.tech -> **New Project** -> pick a US East region.
+2. On the project dashboard, click **Connect**, turn on **Connection pooling**, and copy the connection string (`postgresql://...-pooler...neon.tech/neondb?sslmode=require`).
+3. In Vercel -> project **Settings -> Environment Variables**, add `DATABASE_URL` with that value -> Redeploy.
 
-### 4. (Optional) Auto-send Bonusly
-Add `BONUSLY_API_TOKEN` (create one in Bonusly → Settings → Integrations → API) and optionally `BONUSLY_HASHTAG` (default `#holidayfun`).
-The bonus is given **from the account that owns the token**, so that person needs 15+ points in their giving balance. Winners must have entered their Bonusly handle.
+**Tables**: the app creates its 3 tables (`rounds`, `captions`, `votes`) automatically on the first page load. If you prefer, paste `schema.sql` into the Neon **SQL Editor** and run it first.
+
+### 4. Run the game
+1. Open the site once to check the photos show up (this also creates the database tables).
+2. Share the link in the morning.
+3. At the end of the day: scroll to the bottom -> **Organizer login** -> enter your `ADMIN_KEY` -> **Close submissions and open voting**.
+4. When voting is done: **Close voting**, then send the Bonusly.
+
+Recommended: in Vercel -> **Settings -> Deployment Protection**, require Vercel Authentication or SSO so only employees can open the site.
 
 ## Run locally
 ```bash
 npm install
-cp .env.example .env.local   # set ADMIN_PASSWORD (Redis optional locally)
+cp .env.example .env.local     # or: npx vercel env pull .env.local
+# fill in ADMIN_KEY and DATABASE_URL
 npm run dev
 ```
-Open http://localhost:3000 (game) and http://localhost:3000/admin (host).
 
-## Customize
-- **Photos**: edit `lib/images.ts`. Current photos are from Unsplash (free under the Unsplash License, credited in the UI).
-- **Prize**: `PRIZE` in `lib/game.ts`.
-- **Caption length**: `MAX_CAPTION` in `lib/game.ts`.
-- **Colors**: CSS variables at the top of `app/globals.css`.
+## Change the photos
+1. Put image files in `public/images/`.
+2. Edit `lib/images.ts`: one line per photo with an `id`, the `src` path (`/images/your-file.jpg`) and an optional `alt` description.
+3. Commit and push. Change photos **before** the game starts (or after a Reset game), since captions are tied to each photo's `id`.
+
+## Data model
+- `rounds`: a single row (id 1) holding the game status (`submitting` -> `voting` -> `closed`) and the winner. Created automatically.
+- `captions`: one per person per photo (database-enforced, so no edits or duplicates).
+- `votes`: one per person per photo.
+- Leaderboard = total votes received per player.
 
 ## Notes
-- Identity is lightweight (a random ID stored in the browser + typed name). It's meant for a friendly internal game, not tamper-proof voting. For stricter control, put the Vercel deployment behind SSO (Vercel → Settings → Deployment Protection).
-- Leaderboard rows are keyed by display name (case-insensitive), so ask players to use the same name each round.
+- The email check confirms the address ends in `@agilebits.com`; it doesn't verify ownership. Use Deployment Protection for real sign-in.
+- Some photos are movie stills / memes. Keep the site internal.

@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getPublicState } from "@/lib/game";
+import { getState } from "@/lib/game";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
-  const playerId = req.nextUrl.searchParams.get("playerId");
-  return NextResponse.json(await getPublicState(playerId));
+  try {
+    return NextResponse.json(await getState(req.nextUrl.searchParams.get("email")));
+  } catch (e) {
+    return NextResponse.json({ error: (e as Error).message }, { status: 500 });
+  }
 }
