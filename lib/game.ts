@@ -40,11 +40,14 @@ async function currentRound(): Promise<RoundRow> {
     SELECT id, phase, winner_caption_id, bonusly_sent FROM rounds WHERE id = ${GAME_ID}`;
   let rows = await select();
   if (!rows[0]) {
-    await q`INSERT INTO rounds (id, number, phase, images)
-            VALUES (${GAME_ID}, 1, 'submitting', ${JSON.stringify(IMAGES)}::jsonb)
-            ON CONFLICT (id) DO NOTHING`;
-    rows = await select();
+    // Create the game row (or return the existing one) in a single statement
+    rows = await q<RoundRow>`
+      INSERT INTO rounds (id, number, phase, images)
+      VALUES (${GAME_ID}, 1, 'submitting', ${JSON.stringify(IMAGES)}::jsonb)
+      ON CONFLICT (id) DO UPDATE SET number = rounds.number
+      RETURNING id, phase, winner_caption_id, bonusly_sent`;
   }
+  if (!rows[0]) throw new Error("Could not create the game in the database. Check that DATABASE_URL points to your Neon database.");
   return rows[0];
 }
 
