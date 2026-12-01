@@ -138,6 +138,17 @@ export default function Organizer({ onChanged }: { onChanged: () => void }) {
                 Close voting
               </button>
             </div>
+            <div className={`step ${round?.phase === "closed" ? "active" : ""}`}>
+              <p className="step-title">3. Reset game</p>
+              <p className="muted">Deletes every caption and vote, clears the leaderboard and reopens submissions. Use it after testing or to play again.</p>
+              <button
+                className="ghost"
+                disabled={busy}
+                onClick={() => act("resetAll", {}, "Reset the game? This deletes ALL captions, votes and the leaderboard and reopens submissions. This cannot be undone.")}
+              >
+                Reset game
+              </button>
+            </div>
           </div>
 
           {round?.phase === "closed" && w && (
@@ -198,13 +209,6 @@ export default function Organizer({ onChanged }: { onChanged: () => void }) {
             </details>
           )}
 
-          <details className="moderation">
-            <summary>Danger zone</summary>
-            <p className="muted">Deletes every caption and vote and reopens submissions. Use it to run the game again.</p>
-            <button className="ghost" disabled={busy} onClick={() => act("resetAll", {}, "Delete ALL captions and votes and reopen submissions? This cannot be undone.")}>
-              Reset game
-            </button>
-          </details>
 
           {msg && <p className={msg.type === "ok" ? "ok" : "hint-error"}>{msg.text}</p>}
         </div>
